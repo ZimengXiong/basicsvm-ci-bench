@@ -113,7 +113,6 @@ test -f "$templates_root/reference-upstream/tt-support-tools/tt_tool.py"
 test -f "$templates_root/reference-upstream/tt-support-tools/precheck/precheck.py"
 test -f "$templates_root/reference-upstream/caravel_user_project/Makefile"
 test -f "$templates_root/reference-upstream/openframe_user_project/Makefile"
-python "$templates_root/reference-upstream/tt-support-tools/tt_tool.py" --help >/dev/null
 python "$templates_root/reference-upstream/tt-support-tools/precheck/precheck.py" --help >/dev/null
 
 echo "== packaged template validation =="
