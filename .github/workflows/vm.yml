@@ -13,9 +13,10 @@ on:
       - 'content/docs-site/use/adder-from-scratch.md'
       - 'scripts/nix'
       - 'scripts/verify-*'
+      - 'scripts/ci/nix-built-paths.sh'
       - '.github/workflows/vm.yml'
   push:
-    branches: ['bench/cached']
+    branches: ['bench/final']
     paths:
       - 'flake.*'
       - 'nix/**'
@@ -26,10 +27,15 @@ on:
       - 'content/docs-site/use/adder-from-scratch.md'
       - 'scripts/nix'
       - 'scripts/verify-*'
+      - 'scripts/ci/nix-built-paths.sh'
       - '.github/workflows/vm.yml'
 
 permissions:
   contents: read
+
+concurrency:
+  group: vm-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   BASICS_USE_SYSTEM_NIX: '1'
@@ -52,13 +58,12 @@ jobs:
           nix eval --json .#nixosConfigurations --apply 'builtins.mapAttrs (_: c: c.config.system.build.toplevel.drvPath)'
 
   verify:
-    needs: evaluate
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04-arm]
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -66,12 +71,21 @@ jobs:
       - uses: cachix/install-nix-action@v32
         with:
           extra_nix_config: ${{ env.NIX_SETTINGS }}
-      - uses: DeterminateSystems/magic-nix-cache-action@v15
+      - uses: actions/cache/restore@v6
+        id: built
         with:
-          use-gha-cache: true
-          use-flakehub: false
-      - name: Build the tool profile and PDK
-        run: nix build --no-link --print-build-logs .#basics-profile .#basics-examples .#basics-templates .#basics-pdks
+          path: ~/nix-built
+          key: nix-built-${{ runner.arch }}-${{ hashFiles('flake.*', 'nix/**') }}
+          restore-keys: nix-built-${{ runner.arch }}-
+      - run: scripts/ci/nix-built-paths.sh restore ~/nix-built
+      - run: nix build --no-link --print-build-logs .#basics-profile
+      - if: steps.built.outputs.cache-hit != 'true'
+        run: scripts/ci/nix-built-paths.sh save ~/nix-built .#basics-profile
+      - if: steps.built.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/nix-built
+          key: ${{ steps.built.outputs.cache-primary-key }}
       - run: scripts/verify-fresh
         env:
           VALIDATE_VM: '0'
