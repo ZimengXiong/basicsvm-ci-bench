@@ -1,0 +1,527 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+usage() {
+  cat >&2 <<'EOF'
+usage: scripts/package-vm TARGET [options]
+
+Targets:
+  macos-apple-silicon   aarch64 zipped UTM bundle
+  macos-intel           x86_64 zipped UTM bundle
+  windows-x86           x86_64 VirtualBox OVA
+  windows-arm           aarch64 VirtualBox VDI, or OVA with --ova/build-release
+  linux-x86             x86_64 VirtualBox OVA
+  linux-arm             aarch64 QEMU qcow2 disk image
+
+Options:
+  --out DIR                  output directory, default: out/release/TARGET
+  --raw PATH                 use an existing raw image instead of building it
+  --repart-build-dir DIR     assemble raw image from a kept failed Nix repart build
+  --keep-raw                 keep raw image when target normally only needs converted disk
+  --archive                  create a .tar.zst release archive
+  --ova                      create an OVA when using a raw/VDI VirtualBox fallback path
+
+Examples:
+  scripts/package-vm windows-x86
+  scripts/package-vm macos-apple-silicon --raw /path/to/basicsvm-aarch64-linux.raw
+  scripts/package-vm windows-arm --ova
+EOF
+}
+
+target="${1:-}"
+if [[ -z "$target" || "$target" == "-h" || "$target" == "--help" ]]; then
+  usage
+  exit 0
+fi
+shift
+
+out=""
+raw_input=""
+repart_build_dir=""
+keep_raw=0
+archive=0
+ova=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --out)
+      out="${2:?missing --out value}"
+      shift 2
+      ;;
+    --raw)
+      raw_input="${2:?missing --raw value}"
+      shift 2
+      ;;
+    --repart-build-dir)
+      repart_build_dir="${2:?missing --repart-build-dir value}"
+      shift 2
+      ;;
+    --keep-raw)
+      keep_raw=1
+      shift
+      ;;
+    --archive)
+      archive=1
+      shift
+      ;;
+    --ova)
+      ova=1
+      shift
+      ;;
+    *)
+      echo "unknown option: $1" >&2
+      usage
+      exit 2
+      ;;
+  esac
+done
+
+case "$target" in
+  macos-apple-silicon)
+    nix_system="aarch64-linux"
+    arch_name="aarch64"
+    format="utm"
+    ;;
+  macos-intel)
+    nix_system="x86_64-linux"
+    arch_name="x86_64"
+    format="utm"
+    ;;
+  windows-x86|linux-x86)
+    nix_system="x86_64-linux"
+    arch_name="x86_64"
+    format="virtualbox"
+    ;;
+  windows-arm)
+    nix_system="aarch64-linux"
+    arch_name="aarch64"
+    format="virtualbox"
+    ;;
+  linux-arm)
+    nix_system="aarch64-linux"
+    arch_name="aarch64"
+    format="qemu"
+    ;;
+  *)
+    echo "unsupported target: $target" >&2
+    usage
+    exit 2
+    ;;
+esac
+
+if [[ -n "$raw_input" && -n "$repart_build_dir" ]]; then
+  echo "--raw and --repart-build-dir are mutually exclusive" >&2
+  exit 2
+fi
+
+out="${out:-$repo_root/out/release/$target}"
+raw_dir="$out/raw"
+pkg_dir="$out/$format"
+checksum_dir="$out/checksums"
+mkdir -p "$raw_dir" "$pkg_dir" "$checksum_dir"
+
+host_path_for_nix_result() {
+  local path="$1"
+  local target
+  if [[ -L "$path" ]]; then
+    target="$(readlink "$path")"
+    if [[ "$target" == /nix/store/* && ! -e "$target" ]]; then
+      printf '%s\n' "$repo_root/.nix-portable/state/.nix-portable$target"
+      return 0
+    fi
+  fi
+  printf '%s\n' "$path"
+}
+
+find_built_ova() {
+  local result_dir="$1"
+  local found
+  result_dir="$(host_path_for_nix_result "$result_dir")"
+  found="$(find -L "$result_dir" -maxdepth 3 -name '*.ova' -type f | head -1)"
+  if [[ -z "$found" ]]; then
+    echo "Nix VirtualBox build did not produce an .ova under $result_dir" >&2
+    exit 1
+  fi
+  printf '%s\n' "$found"
+}
+
+install_ova() {
+  local source_ova="$1"
+  local dest_ova="$2"
+  local existing_ova
+  rm -f "$dest_ova"
+  existing_ova="$(find "$repo_root/out/release" -path "$dest_ova" -prune -o -name 'basicsvm-x86_64-linux.ova' -type f -print | head -1)"
+  if [[ -n "$existing_ova" ]] && command -v cmp >/dev/null 2>&1 && cmp -s "$source_ova" "$existing_ova"; then
+    ln "$existing_ova" "$dest_ova" 2>/dev/null || cp -f "$source_ova" "$dest_ova"
+  else
+    cp -f "$source_ova" "$dest_ova"
+  fi
+}
+
+if [[ "$format" == "virtualbox" && "$nix_system" == "x86_64-linux" && -z "$raw_input" && -z "$repart_build_dir" ]]; then
+  result_dir="$out/nix-virtualbox-result"
+  rm -f "$result_dir"
+  "$repo_root/scripts/nix" build ".#packages.${nix_system}.basics-image-virtualbox" -o "$result_dir" --print-build-logs
+
+  ova_path="$pkg_dir/basicsvm-${arch_name}-linux.ova"
+  install_ova "$(find_built_ova "$result_dir")" "$ova_path"
+
+  cat > "$pkg_dir/README.txt" <<EOF
+bASICs VM - $target
+
+Recommended app: VirtualBox
+VM architecture: $nix_system
+Login user: beaver
+Password: works
+
+Import this appliance in VirtualBox:
+$(basename "$ova_path")
+
+Suggested VM resources:
+- RAM: 6 GB minimum
+- CPU: 4 cores minimum
+- Disk: image virtual size is about 30 GiB
+
+The VM contains the EDA toolchain, SKY130 PDK, examples, and templates. Docs open at https://basics.alpacawebservices.com.
+EOF
+
+  (
+    cd "$out"
+    : > checksums/SHA256SUMS
+    sha256sum "$format/$(basename "$ova_path")" >> checksums/SHA256SUMS
+    sha256sum "$format/README.txt" >> checksums/SHA256SUMS
+  )
+
+  cat <<EOF
+Packaged $target
+  appliance: $ova_path
+  sums:      $checksum_dir/SHA256SUMS
+EOF
+  exit 0
+fi
+
+require_qemu_img() {
+  if ! command -v qemu-img >/dev/null 2>&1; then
+    echo "qemu-img is required for $format packaging" >&2
+    echo "Install qemu/qemu-utils on this builder, then rerun the same command." >&2
+    exit 1
+  fi
+}
+
+find_systemd_repart() {
+  if command -v systemd-repart >/dev/null 2>&1; then
+    command -v systemd-repart
+    return 0
+  fi
+  find /nix/store -path '*/bin/systemd-repart' -type f 2>/dev/null | sort | tail -1
+}
+
+raw_path="$raw_dir/basicsvm-${arch_name}-linux.raw"
+raw_is_external=0
+
+copy_or_decompress_raw() {
+  local src="$1"
+  case "$src" in
+    *.raw)
+      raw_path="$(cd "$(dirname "$src")" && pwd)/$(basename "$src")"
+      raw_is_external=1
+      ;;
+    *.raw.zst)
+      zstd -d -f "$src" -o "$raw_path"
+      ;;
+    *)
+      echo "expected .raw or .raw.zst, got: $src" >&2
+      exit 1
+      ;;
+  esac
+}
+
+find_built_raw() {
+  local result_dir="$1"
+  local found
+  result_dir="$(host_path_for_nix_result "$result_dir")"
+  found="$(find -L "$result_dir" -maxdepth 2 \( -name '*.raw' -o -name '*.raw.zst' \) -type f | head -1)"
+  if [[ -z "$found" ]]; then
+    echo "Nix image build did not produce a .raw or .raw.zst under $result_dir" >&2
+    exit 1
+  fi
+  printf '%s\n' "$found"
+}
+
+find_built_qcow() {
+  local result_dir="$1"
+  local found
+  result_dir="$(host_path_for_nix_result "$result_dir")"
+  found="$(find -L "$result_dir" -maxdepth 2 \( -name '*.qcow2' -o -name '*.qcow' \) -type f | head -1)"
+  if [[ -z "$found" ]]; then
+    echo "Nix image build did not produce a .qcow or .qcow2 under $result_dir" >&2
+    exit 1
+  fi
+  printf '%s\n' "$found"
+}
+
+assemble_from_repart_build_dir() {
+  local build_dir="$1"
+  if [[ ! -f "$build_dir/.attrs.sh" || ! -d "$build_dir/amended-repart.d" ]]; then
+    echo "not a kept Nix repart build directory: $build_dir" >&2
+    exit 1
+  fi
+  if [[ "$(id -u)" -ne 0 ]]; then
+    echo "--repart-build-dir must run as root because systemd-repart mounts loop filesystems." >&2
+    echo "This fallback is for local debugging only; release builds must use the normal Nix image target." >&2
+    exit 1
+  fi
+  local work="$raw_dir/repart-work"
+  rm -rf "$work" "$raw_path"
+  mkdir -p "$work"
+  cp -a "$build_dir/amended-repart.d" "$work/repart.d"
+  systemd_repart="$(find_systemd_repart)"
+  if [[ -z "$systemd_repart" ]]; then
+    echo "systemd-repart is required for --repart-build-dir assembly" >&2
+    exit 1
+  fi
+  (
+    cd "$work"
+    # .attrs.sh is generated by Nix for this exact image derivation.
+    # shellcheck disable=SC1091
+    source "$build_dir/.attrs.sh"
+    "$systemd_repart" "${systemdRepartFlags[@]}" "$raw_path" | tee "$raw_dir/repart-output.json"
+  )
+}
+
+if [[ "$format" == "qemu" && "${BASICS_USE_NIX_QCOW:-0}" == "1" && -z "$raw_input" && -z "$repart_build_dir" ]]; then
+  require_qemu_img
+  result_dir="$out/nix-qcow-result"
+  rm -f "$result_dir"
+  "$repo_root/scripts/nix" build ".#packages.${nix_system}.basics-image-qcow" -o "$result_dir" --print-build-logs
+
+  image="$pkg_dir/basicsvm-${arch_name}-linux.qcow2"
+  built_qcow="$(find_built_qcow "$result_dir")"
+  rm -f "$image"
+  cp -f "$built_qcow" "$image"
+  qemu-img info "$image" > "$pkg_dir/qemu-img-info.txt"
+  if [[ "$format" == "utm" ]]; then
+    if [[ "$nix_system" == "aarch64-linux" ]]; then
+      utm_zip="$("$repo_root/scripts/create-utm-bundle" "$image" "$pkg_dir" "bASICs-VM-Apple-Silicon" aarch64)"
+    else
+      utm_zip="$("$repo_root/scripts/create-utm-bundle" "$image" "$pkg_dir" "bASICs-VM-Intel-Mac" x86_64)"
+    fi
+  fi
+
+  cat > "$pkg_dir/README.txt" <<EOF
+bASICs VM - $target
+
+Recommended app: $([[ "$format" == "utm" ]] && echo "UTM" || echo "QEMU or virt-manager")
+VM architecture: $nix_system
+Login user: beaver
+Password: works
+
+$([[ "$format" == "qemu" ]] && cat <<QEMU_TEXT
+Use this disk image with QEMU, virt-manager, or another Linux virtualization frontend:
+$(basename "$image")
+
+QEMU example:
+qemu-system-aarch64 -machine virt -cpu cortex-a72 -m 8192 -smp 4 -drive if=virtio,file=$(basename "$image") -device virtio-gpu-pci -device virtio-net-pci,netdev=net0 -netdev user,id=net0
+QEMU_TEXT
+)
+$([[ "$format" == "utm" ]] && cat <<UTM_TEXT
+For Mac, the preferred download is the bundled UTM VM:
+$(basename "$utm_zip")
+
+Unzip it, then open the .utm bundle in UTM.
+UTM_TEXT
+)
+
+Suggested VM resources:
+- RAM: 6 GB minimum
+- CPU: 4 cores minimum
+- Disk: image virtual size is about 30 GiB
+
+The VM contains the EDA toolchain, SKY130 PDK, examples, and templates. Docs open at https://basics.alpacawebservices.com.
+EOF
+
+  (
+    cd "$out"
+    : > checksums/SHA256SUMS
+    sha256sum "$format/$(basename "$image")" >> checksums/SHA256SUMS
+    if [[ "$format" == "utm" ]]; then
+      sha256sum "$format/$(basename "$utm_zip")" >> checksums/SHA256SUMS
+    fi
+    sha256sum "$format/README.txt" >> checksums/SHA256SUMS
+  )
+
+  if [[ "$archive" -eq 1 ]]; then
+    archive_path="$out/basicsvm-$target.tar.zst"
+    rm -f "$archive_path"
+    tar --zstd -cf "$archive_path" -C "$out" "$format" checksums
+  fi
+
+  cat <<EOF
+Packaged $target
+  image: $image
+  info:  $pkg_dir/qemu-img-info.txt
+  sums:  $checksum_dir/SHA256SUMS
+EOF
+  if [[ "${archive:-0}" -eq 1 ]]; then
+    echo "  archive: $archive_path"
+  fi
+  exit 0
+fi
+
+if [[ -n "$raw_input" ]]; then
+  copy_or_decompress_raw "$raw_input"
+elif [[ -n "$repart_build_dir" ]]; then
+  assemble_from_repart_build_dir "$repart_build_dir"
+else
+  result_dir="$out/nix-repart-result"
+  rm -f "$result_dir"
+  repart_package="basics-image-repart"
+  case "$target" in
+    macos-apple-silicon|macos-intel)
+      repart_package="basics-image-repart-spice"
+      ;;
+    windows-arm)
+      repart_package="basics-image-repart-virtualbox"
+      ;;
+  esac
+  if ! "$repo_root/scripts/nix" build ".#packages.${nix_system}.${repart_package}" -o "$result_dir" --print-build-logs; then
+    cat >&2 <<EOF
+
+Nix built the system closure but failed during final image assembly.
+Release builds are intentionally noninteractive. Fix the Nix image assembly
+failure above, then rerun scripts/release-all.
+
+EOF
+    exit 1
+  fi
+  copy_or_decompress_raw "$(find_built_raw "$result_dir")"
+  repart_json="$(find "$(host_path_for_nix_result "$result_dir")" -maxdepth 2 -name 'repart-output.json' -type f | head -1 || true)"
+  if [[ -n "$repart_json" ]]; then
+    cp -f "$repart_json" "$raw_dir/repart-output.json"
+  fi
+fi
+
+require_qemu_img
+ova_path=""
+
+case "$format" in
+  utm)
+    image="$pkg_dir/basicsvm-${arch_name}-linux.qcow2"
+    rm -f "$image"
+    qemu-img convert -p -f raw -O qcow2 "$raw_path" "$image"
+    qemu-img info "$image" > "$pkg_dir/qemu-img-info.txt"
+    if [[ "$nix_system" == "aarch64-linux" ]]; then
+      utm_zip="$("$repo_root/scripts/create-utm-bundle" "$image" "$pkg_dir" "bASICs-VM-Apple-Silicon" aarch64)"
+    else
+      utm_zip="$("$repo_root/scripts/create-utm-bundle" "$image" "$pkg_dir" "bASICs-VM-Intel-Mac" x86_64)"
+    fi
+    ;;
+  virtualbox)
+    image="$pkg_dir/basicsvm-${arch_name}-linux.vdi"
+    rm -f "$image"
+    qemu-img convert -p -f raw -O vdi "$raw_path" "$image"
+    qemu-img info "$image" > "$pkg_dir/qemu-img-info.txt"
+    if [[ "$ova" -eq 1 ]]; then
+      ova_path="$pkg_dir/bASICs-VM-${arch_name}.ova"
+      ova_ostype="Linux_64"
+      if [[ "$arch_name" == "aarch64" ]]; then
+        ova_ostype="Debian_arm64"
+      fi
+      "$repo_root/scripts/create-virtualbox-appliance" "$image" "$ova_path" --ostype "$ova_ostype"
+    fi
+    ;;
+  qemu)
+    image="$pkg_dir/basicsvm-${arch_name}-linux.qcow2"
+    rm -f "$image"
+    qemu-img convert -p -f raw -O qcow2 "$raw_path" "$image"
+    qemu-img info "$image" > "$pkg_dir/qemu-img-info.txt"
+    ;;
+esac
+
+cat > "$pkg_dir/README.txt" <<EOF
+bASICs VM - $target
+
+Recommended app: $(case "$format" in utm) echo "UTM" ;; qemu) echo "QEMU or virt-manager" ;; *) echo "VirtualBox" ;; esac)
+VM architecture: $nix_system
+Login user: beaver
+Password: works
+
+Import/use the disk image in this folder:
+$(basename "$image")
+
+$([[ "$format" == "qemu" ]] && cat <<QEMU_TEXT
+
+Use this disk image with QEMU, virt-manager, or another Linux virtualization frontend.
+
+QEMU example:
+qemu-system-aarch64 -machine virt -cpu cortex-a72 -m 8192 -smp 4 -drive if=virtio,file=$(basename "$image") -device virtio-gpu-pci -device virtio-net-pci,netdev=net0 -netdev user,id=net0
+QEMU_TEXT
+)
+
+$([[ -n "$ova_path" ]] && cat <<OVA_TEXT
+
+For VirtualBox, the preferred download is the bundled appliance:
+$(basename "$ova_path")
+
+Open VirtualBox, choose File -> Import Appliance, and select the .ova file.
+OVA_TEXT
+)
+
+$([[ "$format" == "utm" ]] && cat <<UTM_TEXT
+
+For Mac, the preferred download is the bundled UTM VM:
+$(basename "$utm_zip")
+
+Unzip it, then open the .utm bundle in UTM.
+UTM_TEXT
+)
+
+Suggested VM resources:
+- RAM: 6 GB minimum
+- CPU: 4 cores minimum
+- Disk: image virtual size is about 30 GiB
+
+The VM contains the EDA toolchain, SKY130 PDK, examples, and templates. Docs open at https://basics.alpacawebservices.com.
+EOF
+
+(
+  cd "$out"
+  : > checksums/SHA256SUMS
+  if [[ "$keep_raw" -eq 1 && "$raw_is_external" -ne 1 && -f raw/basicsvm-${arch_name}-linux.raw ]]; then
+    sha256sum raw/basicsvm-${arch_name}-linux.raw > checksums/SHA256SUMS
+  fi
+  sha256sum "$format/$(basename "$image")" >> checksums/SHA256SUMS
+  if [[ -n "$ova_path" ]]; then
+    sha256sum "$format/$(basename "$ova_path")" >> checksums/SHA256SUMS
+  fi
+  if [[ "$format" == "utm" ]]; then
+    sha256sum "$format/$(basename "$utm_zip")" >> checksums/SHA256SUMS
+  fi
+  sha256sum "$format/README.txt" >> checksums/SHA256SUMS
+  if [[ -f raw/repart-output.json ]]; then
+    sha256sum raw/repart-output.json >> checksums/SHA256SUMS
+  fi
+)
+
+if [[ "$keep_raw" -ne 1 && "$raw_is_external" -ne 1 ]]; then
+  rm -f "$raw_path"
+fi
+
+if [[ "$archive" -eq 1 ]]; then
+  archive_path="$out/basicsvm-$target.tar.zst"
+  rm -f "$archive_path"
+  tar --zstd -cf "$archive_path" -C "$out" "$format" checksums
+fi
+
+cat <<EOF
+Packaged $target
+  image: $image
+  info:  $pkg_dir/qemu-img-info.txt
+  sums:  $checksum_dir/SHA256SUMS
+EOF
+
+if [[ "${archive:-0}" -eq 1 ]]; then
+  echo "  archive: $archive_path"
+fi
