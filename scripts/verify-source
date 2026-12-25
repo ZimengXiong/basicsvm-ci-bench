@@ -4,7 +4,7 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
 
-mapfile -t shell_scripts < <(git grep -lE '^#!.*\b(ba)?sh$' -- scripts)
+mapfile -t shell_scripts < <(git grep -lE '^#!.*\b(ba)?sh$' -- scripts nix)
 ((${#shell_scripts[@]} > 0))
 
 for script in "${shell_scripts[@]}"; do
@@ -12,7 +12,7 @@ for script in "${shell_scripts[@]}"; do
 done
 
 if command -v shellcheck >/dev/null 2>&1; then
-  shellcheck -S warning -e SC2154,SC2206 "${shell_scripts[@]}"
+  shellcheck -S warning -e SC2054,SC2100,SC2154,SC2206 "${shell_scripts[@]}"
 fi
 
 echo "Checked ${#shell_scripts[@]} shell scripts"

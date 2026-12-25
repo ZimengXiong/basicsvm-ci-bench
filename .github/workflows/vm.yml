@@ -15,7 +15,7 @@ on:
       - 'scripts/verify-*'
       - '.github/workflows/vm.yml'
   push:
-    branches: ['bench/after*']
+    branches: ['bench/cached']
     paths:
       - 'flake.*'
       - 'nix/**'
@@ -58,12 +58,11 @@ jobs:
   verify:
     needs: evaluate
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
-        script: [verify-fresh, verify-adder-doc]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -71,6 +70,14 @@ jobs:
       - uses: cachix/install-nix-action@v32
         with:
           extra_nix_config: ${{ env.NIX_SETTINGS }}
-      - run: scripts/${{ matrix.script }}
+      - uses: DeterminateSystems/magic-nix-cache-action@v15
+        with:
+          use-gha-cache: true
+          use-flakehub: false
+      - name: Build the tool profile and PDK
+        run: nix build --no-link --print-build-logs .#basics-profile .#basics-examples .#basics-templates .#basics-pdks
+      - run: scripts/verify-fresh
         env:
           VALIDATE_VM: '0'
+      - if: success() || failure()
+        run: scripts/verify-adder-doc
