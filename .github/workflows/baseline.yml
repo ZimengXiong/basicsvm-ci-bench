@@ -1,0 +1,75 @@
+name: baseline
+on:
+  push:
+    branches: ['bench/baseline*']
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  BASICS_USE_SYSTEM_NIX: '1'
+jobs:
+  source:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: time scripts/verify-source
+      - if: always()
+        run: shellcheck --version && shellcheck -S warning $(grep -lE '^#!.*sh' scripts/*)
+  docs:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - run: cd content/docs-site && npm install
+      - run: cd content/docs-site && node scripts/generate-og-images.mjs
+      - run: cd content/docs-site && npx vitepress build && node scripts/copy-questionnaire.mjs
+  eval:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        attr: [basics-x86_64, basics-aarch64, smoke-x86_64, smoke-aarch64]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/nix
+      - run: time nix eval --raw .#nixosConfigurations.${{ matrix.attr }}.config.system.build.toplevel.drvPath
+  fresh:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/nix
+      - run: time VALIDATE_VM=0 scripts/verify-fresh
+      - if: always()
+        run: df -h /
+  adder:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/nix
+      - run: time scripts/verify-adder-doc
+  smoke-image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/nix
+      - run: time scripts/package-smoke macos-intel
+  vm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/nix
+      - run: time scripts/build-vm x86_64
