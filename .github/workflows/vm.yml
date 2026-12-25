@@ -3,7 +3,7 @@ name: VM
 on:
   workflow_dispatch:
   pull_request:
-    paths: &paths
+    paths:
       - 'flake.*'
       - 'nix/**'
       - 'nixos/**'
@@ -16,6 +16,17 @@ on:
       - '.github/workflows/vm.yml'
   push:
     branches: ['bench/after*']
+    paths:
+      - 'flake.*'
+      - 'nix/**'
+      - 'nixos/**'
+      - 'assets/**'
+      - 'content/examples/**'
+      - 'content/templates/**'
+      - 'content/docs-site/use/adder-from-scratch.md'
+      - 'scripts/nix'
+      - 'scripts/verify-*'
+      - '.github/workflows/vm.yml'
 
 permissions:
   contents: read
@@ -41,7 +52,8 @@ jobs:
       - uses: cachix/install-nix-action@v32
         with:
           extra_nix_config: ${{ env.NIX_SETTINGS }}
-      - run: nix eval --json .#nixosConfigurations --apply 'builtins.mapAttrs (_: c: c.config.system.build.toplevel.drvPath)'
+      - run: |
+          nix eval --json .#nixosConfigurations --apply 'builtins.mapAttrs (_: c: c.config.system.build.toplevel.drvPath)'
 
   verify:
     needs: evaluate
