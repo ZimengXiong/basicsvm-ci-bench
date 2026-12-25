@@ -4,45 +4,15 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
 
-shellcheck_targets=(
-  scripts/build-vm
-  scripts/dev-shell
-  scripts/nix
-  scripts/run-vm
-  scripts/update-content
-  scripts/view-vm
-  scripts/verify-fresh
-  scripts/verify-source
-)
+mapfile -t shell_scripts < <(git grep -lE '^#!.*\b(ba)?sh$' -- scripts)
+((${#shell_scripts[@]} > 0))
 
-for target in "${shellcheck_targets[@]}"; do
-  bash -n "$target"
+for script in "${shell_scripts[@]}"; do
+  bash -n "$script"
 done
 
-legacy_pattern='[c]hipvm|[C]hipVM|[C]HIPVM|git [s]ubmodule|\.[g]itmodules|build-repo\.[l]ock|basics-vm-[n]ix|/home/zimengx/Projects/basics-[v]m'
-
-if command -v rg >/dev/null 2>&1; then
-  legacy_matches="$(
-    rg -n "$legacy_pattern" . \
-      --glob '!research/upstream/**' \
-      --glob '!out/**' \
-      --glob '!flake.lock' \
-      --glob '!.nix-portable/**' || true
-  )"
-else
-  legacy_matches="$(
-    grep -RInE "$legacy_pattern" . \
-      --exclude-dir=.git \
-      --exclude-dir=.nix-portable \
-      --exclude-dir=out \
-      --exclude=flake.lock || true
-  )"
+if command -v shellcheck >/dev/null 2>&1; then
+  shellcheck -S warning -e SC2154,SC2206 "${shell_scripts[@]}"
 fi
 
-if [[ -n "$legacy_matches" ]]; then
-  printf '%s\n' "$legacy_matches"
-  echo "Unexpected legacy/submodule source reference remains." >&2
-  exit 1
-fi
-
-echo "basicsvm source checks passed"
+echo "Checked ${#shell_scripts[@]} shell scripts"

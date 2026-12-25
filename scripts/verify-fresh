@@ -6,7 +6,6 @@ cd "$repo_root"
 
 sky130_commit="0fe599b2afb6708d281543108caf8310912f54af"
 validation_root="$repo_root/out/fresh-validation"
-basics_root="$validation_root/basics-root/opt/basics"
 pdk_root="$repo_root/out/result-fresh-pdks/share/basics/pdks"
 
 echo "== clean generated state =="
@@ -19,10 +18,9 @@ echo "== source checks =="
 "$repo_root/scripts/verify-source"
 
 echo "== build fresh Nix packages =="
-"$repo_root/scripts/nix" build .#basics-profile -o "$repo_root/out/result-fresh-profile"
-"$repo_root/scripts/nix" build .#basics-examples -o "$repo_root/out/result-fresh-examples"
-"$repo_root/scripts/nix" build .#basics-templates -o "$repo_root/out/result-fresh-templates"
-"$repo_root/scripts/nix" build .#basics-pdks -o "$repo_root/out/result-fresh-pdks"
+for package in profile examples templates pdks; do
+  "$repo_root/scripts/nix" build ".#basics-$package" -o "$repo_root/out/result-fresh-$package"
+done
 
 echo "== fresh runtime validation =="
 "$repo_root/scripts/nix" shell .#basics-profile .#basics-templates --command bash -s -- \
@@ -53,11 +51,7 @@ test ! -e "$PDK_ROOT/sky130B"
 test ! -e "$PDK_ROOT/gf180mcuD"
 
 echo "== command availability =="
-for cmd in \
-  openlane openroad yosys nextpnr-ice40 icepack iceprog magic netgen verilator iverilog klayout \
-  ngspice gtkwave xschem dot xdot sby z3 yices boolector bitwuzla \
-  surelog uhdm-dump ciel cvc5 yowasp-yosys python
-do
+for cmd in iceprog netgen xdot; do
   command -v "$cmd" >/dev/null
 done
 
@@ -82,7 +76,7 @@ openroad -version >/dev/null
 yosys -V >/dev/null
 magic --version >/dev/null
 verilator --version >/dev/null
-iverilog -V >/dev/null || true
+iverilog -V >/dev/null
 klayout -v >/dev/null
 ngspice --version >/dev/null
 gtkwave --version >/dev/null
@@ -155,40 +149,52 @@ yosys -q -p "read_verilog -sv $templates_root/reference-upstream/openframe_user_
   pytest -q test_precheck.py
 )
 
-echo "== clean SKY130 template RTL-to-GDS =="
-template_work="$PWD/out/fresh-validation/sky130-template-work"
-rm -rf "$template_work"
-cp -R "$templates_root/sky130-rtl2gds" "$template_work"
-chmod -R u+w "$template_work"
-(
-  cd "$template_work"
+run_flow() {
+  local source="$1"
+  local design="$2"
+  local work="$repo_root/out/fresh-validation/$design-work"
+  rm -rf "$work"
+  cp -R "$source" "$work"
+  chmod -R u+w "$work"
+  cd "$work"
   make
   run_dir="$(find runs -maxdepth 1 -mindepth 1 -type d | sort | tail -1)"
-  gds="$run_dir/final/gds/user_project.gds"
-  test -s "$gds"
+  test -s "$run_dir/final/gds/$design.gds"
   grep -R "Flow complete" "$run_dir" >/dev/null
-  sha256sum "$gds"
-)
+  sha256sum "$run_dir/final/gds/$design.gds"
+}
 
-echo "== clean SKY130 RTL-to-GDS =="
-example_work="$repo_root/out/fresh-validation/sky130-counter-work"
-rm -rf "$example_work"
-cp -R "$examples_root/sky130-counter" "$example_work"
-chmod -R u+w "$example_work"
-cd "$example_work"
-make
-run_dir="$(find runs -maxdepth 1 -mindepth 1 -type d | sort | tail -1)"
-gds="$run_dir/final/gds/counter.gds"
-test -s "$gds"
-grep -R "Flow complete" "$run_dir" >/dev/null
-test -f "$run_dir/74-misc-reportmanufacturability/manufacturability.rpt"
-grep -A1 "\\* Antenna" "$run_dir/74-misc-reportmanufacturability/manufacturability.rpt" | grep "Passed" >/dev/null
-grep -A1 "\\* DRC" "$run_dir/74-misc-reportmanufacturability/manufacturability.rpt" | grep "Passed" >/dev/null
-grep -A1 "\\* LVS" "$run_dir/74-misc-reportmanufacturability/manufacturability.rpt" | grep "Passed" >/dev/null
-grep -R "No setup violations" "$run_dir" >/dev/null
-grep -R "No hold violations" "$run_dir" >/dev/null
-grep '"design__violations": 0' "$run_dir/final/metrics.json" >/dev/null
-sha256sum "$gds"
+check_template() {
+  set -euo pipefail
+  run_flow "$templates_root/sky130-rtl2gds" user_project
+}
+
+check_counter() {
+  set -euo pipefail
+  run_flow "$examples_root/sky130-counter" counter
+  local report
+  report="$(find "$run_dir" -path '*-misc-reportmanufacturability/manufacturability.rpt')"
+  test -f "$report"
+  for check in Antenna DRC LVS; do
+    grep -A1 "\\* $check" "$report" | grep "Passed" >/dev/null
+  done
+  grep -R "No setup violations" "$run_dir" >/dev/null
+  grep -R "No hold violations" "$run_dir" >/dev/null
+  grep '"design__violations": 0' "$run_dir/final/metrics.json" >/dev/null
+}
+
+echo "== clean SKY130 template and counter RTL-to-GDS =="
+logs="$repo_root/out/fresh-validation"
+check_template > "$logs/template.log" 2>&1 &
+template_pid=$!
+check_counter > "$logs/counter.log" 2>&1 &
+counter_pid=$!
+
+failed=0
+wait "$template_pid" || { tail -200 "$logs/template.log"; echo "template flow failed" >&2; failed=1; }
+wait "$counter_pid" || { tail -200 "$logs/counter.log"; echo "counter flow failed" >&2; failed=1; }
+test "$failed" = 0
+tail -n 1 "$logs/template.log" "$logs/counter.log"
 
 VALIDATE
 

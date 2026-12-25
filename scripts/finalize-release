@@ -48,7 +48,6 @@ copy_target() {
   local image_glob="$3"
   local bundle_glob="${4:-}"
   local source_dir="$source_root/$target/$format"
-  local checksum_dir="$source_root/$target/checksums"
   local dest_dir="$final_root/$target"
 
   if [[ ! -d "$source_dir" ]]; then
